@@ -3,7 +3,6 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <string.h>
-#import <ctype.h>
 #import <stdarg.h>
 #import <unistd.h>
 #import <stdlib.h>
@@ -17,7 +16,6 @@ typedef struct MethodInfo MethodInfo;
 typedef struct FieldInfo FieldInfo;
 typedef struct Il2CppType Il2CppType;
 typedef struct Il2CppObject Il2CppObject;
-typedef struct Il2CppException Il2CppException;
 typedef struct Il2CppThread Il2CppThread;
 
 static Il2CppDomain* (*fn_domain_get)(void);
@@ -31,7 +29,6 @@ static uint32_t (*fn_field_get_flags)(FieldInfo*);
 static const Il2CppType* (*fn_field_get_type)(FieldInfo*);
 static void (*fn_field_static_get_value)(FieldInfo*, void*);
 static void (*fn_field_get_value)(Il2CppObject*, FieldInfo*, void*);
-static void (*fn_field_set_value)(Il2CppObject*, FieldInfo*, void*);
 static char* (*fn_type_get_name)(const Il2CppType*);
 static const char* (*fn_class_get_name)(Il2CppClass*);
 static const char* (*fn_class_get_namespace)(Il2CppClass*);
@@ -40,12 +37,7 @@ static Il2CppThread* (*fn_thread_attach)(Il2CppDomain*);
 
 static NSMutableString *g_log;
 static void *g_ufHandle = NULL;
-static BOOL g_loggedResolve = NO;
-static BOOL g_domainReady = NO;
-static int g_editCount = 0;
-static BOOL g_patchedOnce = NO;
-static BOOL g_alertLoaded = NO;
-static BOOL g_alertDone = NO;
+static BOOL g_done = NO;
 static int g_pollCount = 0;
 
 static NSString *docPath(NSString *n) {
@@ -67,7 +59,7 @@ static void logMsg(NSString *fmt, ...) {
     writeLog();
 }
 
-static void showAlert(NSString *title, NSString *msg) {
+static void showAlert(NSString *msg) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIWindow *kw = nil;
         for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
@@ -81,7 +73,7 @@ static void showAlert(NSString *title, NSString *msg) {
         UIViewController *root = kw.rootViewController;
         while (root.presentedViewController) root = root.presentedViewController;
         if (!root) return;
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:title
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"TF3 IAP"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleAlert];
         [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
@@ -126,17 +118,12 @@ static void resolveAPI(void) {
     R(fn_field_get_type, "il2cpp_field_get_type");
     R(fn_field_static_get_value, "il2cpp_field_static_get_value");
     R(fn_field_get_value, "il2cpp_field_get_value");
-    R(fn_field_set_value, "il2cpp_field_set_value");
     R(fn_type_get_name, "il2cpp_type_get_name");
     R(fn_class_get_name, "il2cpp_class_get_name");
     R(fn_class_get_namespace, "il2cpp_class_get_namespace");
     R(fn_object_get_class, "il2cpp_object_get_class");
     R(fn_thread_attach, "il2cpp_thread_attach");
 #undef R
-    if (fn_domain_get && !g_loggedResolve) {
-        g_loggedResolve = YES;
-        logMsg(@"api resolved domain_get=%p uf=%p", fn_domain_get, uf);
-    }
 }
 
 static FieldInfo *findField(Il2CppClass *k, const char *name) {
@@ -148,35 +135,37 @@ static FieldInfo *findField(Il2CppClass *k, const char *name) {
     return NULL;
 }
 
-static void unlockEntitlement(Il2CppObject *ent) {
-    if (!ent || !fn_object_get_class) return;
-    Il2CppClass *ek = fn_object_get_class(ent);
-    if (!ek) return;
-    FieldInfo *unlockedF = findField(ek, "<IsUnlocked>k__BackingField");
-    if (unlockedF) {
-        uint8_t v = 1;
-        fn_field_set_value(ent, unlockedF, &v);
-        g_editCount++;
-    }
-    FieldInfo *srcF = findField(ek, "<Source>k__BackingField");
-    if (srcF) {
-        int32_t src = 3;
-        fn_field_set_value(ent, srcF, &src);
-        g_editCount++;
-    }
+static NSString *strFromIl2Cpp(void *s) {
+    if (!s) return nil;
+    int32_t len = *(int32_t *)((uint8_t *)s + 16);
+    if (len < 0 || len > 512) return @"<invalid>";
+    const uint16_t *chars = (const uint16_t *)((uint8_t *)s + 20);
+    return [[NSString alloc] initWithCharacters:chars length:len];
 }
 
-static void tryPatchMainThread(void) {
+static void printStringField(Il2CppClass *k, Il2CppObject *obj, const char *fname, const char *label) {
+    FieldInfo *f = findField(k, fname);
+    if (!f) { logMsg(@"%s: field %s not found", label, fname); return; }
+    void *strObj = NULL;
+    if (obj) fn_field_get_value(obj, f, &strObj);
+    else fn_field_static_get_value(f, &strObj);
+    NSString *s = strFromIl2Cpp(strObj);
+    logMsg(@"%s %s = %@", label, fname, s ?: @"(null)");
+}
+
+static void printBoolField(Il2CppClass *k, Il2CppObject *obj, const char *fname) {
+    FieldInfo *f = findField(k, fname);
+    if (!f) { logMsg(@"field %s not found", fname); return; }
+    uint8_t v = 0;
+    fn_field_get_value(obj, f, &v);
+    logMsg(@"bool %s = %d", fname, v);
+}
+
+static void diagOnMainThread(void) {
     g_pollCount++;
-    if (!fn_domain_get || !fn_domain_get_assemblies || !fn_class_from_name) {
-        logMsg(@"poll %d: api not ready", g_pollCount);
-        return;
-    }
+    if (!fn_domain_get || !fn_domain_get_assemblies || !fn_class_from_name) return;
     Il2CppDomain *d = fn_domain_get();
-    if (!d) {
-        logMsg(@"poll %d: domain null", g_pollCount);
-        return;
-    }
+    if (!d) return;
     if (fn_thread_attach) fn_thread_attach(d);
 
     size_t asmCount = 0;
@@ -190,20 +179,8 @@ static void tryPatchMainThread(void) {
         const char *iname = fn_image_get_name ? fn_image_get_name(img) : NULL;
         if (iname && strcmp(iname, "Assembly-CSharp.dll") == 0) { csImg = img; break; }
     }
-    if (!csImg) { logMsg(@"poll %d: no Assembly-CSharp", g_pollCount); return; }
+    if (!csImg) return;
 
-    // 静态 Locked
-    Il2CppClass *entK = fn_class_from_name(csImg, "GZ.IAP", "IAPEntitlement");
-    if (entK) {
-        FieldInfo *lockF = findField(entK, "Locked");
-        if (lockF) {
-            void *lockedObj = NULL;
-            fn_field_static_get_value(lockF, &lockedObj);
-            if (lockedObj) unlockEntitlement((Il2CppObject *)lockedObj);
-        }
-    }
-
-    // IAPServiceFactory.instance
     Il2CppClass *facK = fn_class_from_name(csImg, "GZ.IAP", "IAPServiceFactory");
     Il2CppObject *service = NULL;
     if (facK) {
@@ -215,111 +192,94 @@ static void tryPatchMainThread(void) {
         }
     }
     if (!service) {
-        logMsg(@"poll %d: service null", g_pollCount);
+        if (g_pollCount % 10 == 0) logMsg(@"poll %d: service null", g_pollCount);
         return;
     }
 
-    Il2CppClass *sk = fn_object_get_class(service);
-    const char *scn = fn_class_get_name(sk) ?: "?";
-    const char *sns = fn_class_get_namespace(sk) ?: "";
-    if (!g_patchedOnce) {
-        logMsg(@"service found at poll %d: %p class=%s.%s", g_pollCount, service, sns, scn);
+    // 静态 DefaultPurchaseKey
+    Il2CppClass *storeK = fn_class_from_name(csImg, "GZ.IAP", "ProfileIAPEntitlementStore");
+    if (storeK) {
+        printStringField(storeK, NULL, "DefaultPurchaseKey", "STATIC");
+        printStringField(storeK, NULL, "DefaultGooglePlayPassKey", "STATIC");
     }
 
-    FieldInfo *f1 = findField(sk, "isPermanentPurchaseUnlocked");
-    if (f1) { uint8_t v = 1; fn_field_set_value(service, f1, &v); }
-    FieldInfo *f2 = findField(sk, "wasUnlockedAtStartup");
-    if (f2) { uint8_t v = 1; fn_field_set_value(service, f2, &v); }
+    Il2CppClass *sk = fn_object_get_class(service);
+    logMsg(@"service=%p class=%s.%s",
+           service,
+           fn_class_get_namespace(sk) ?: "",
+           fn_class_get_name(sk) ?: "?");
 
+    printBoolField(sk, service, "isPermanentPurchaseUnlocked");
+    printBoolField(sk, service, "wasUnlockedAtStartup");
+
+    // entitlement 当前值
     FieldInfo *entF = findField(sk, "entitlement");
     if (entF) {
         Il2CppObject *ent = NULL;
         fn_field_get_value(service, entF, &ent);
-        if (ent) unlockEntitlement(ent);
+        if (ent) {
+            Il2CppClass *ek = fn_object_get_class(ent);
+            logMsg(@"entitlement obj=%p class=%s.%s",
+                   ent,
+                   fn_class_get_namespace(ek) ?: "",
+                   fn_class_get_name(ek) ?: "?");
+            printBoolField(ek, ent, "<IsUnlocked>k__BackingField");
+            FieldInfo *srcF = findField(ek, "<Source>k__BackingField");
+            if (srcF) {
+                int32_t src = -1;
+                fn_field_get_value(ent, srcF, &src);
+                logMsg(@"entitlement Source = %d", src);
+            }
+        } else {
+            logMsg(@"entitlement null");
+        }
     }
 
-    // 也检查 entitlementStore 里的字段（若为 ProfileIAPEntitlementStore 无 bool，安全）
+    // entitlementStore 实例和 purchaseKey
     FieldInfo *storeF = findField(sk, "entitlementStore");
     if (storeF) {
         Il2CppObject *store = NULL;
         fn_field_get_value(service, storeF, &store);
         if (store) {
             Il2CppClass *stk = fn_object_get_class(store);
-            void *it = NULL; FieldInfo *f;
-            while ((f = fn_class_get_fields(stk, &it))) {
-                if (fn_field_get_flags(f) & 0x10) continue;
-                const Il2CppType *ft = fn_field_get_type(f);
-                char *tn = (ft && fn_type_get_name) ? fn_type_get_name(ft) : NULL;
-                if (tn && strstr(tn, "Boolean")) {
-                    uint8_t v = 1;
-                    fn_field_set_value(store, f, &v);
-                }
-                if (tn) free(tn);
-            }
+            logMsg(@"store obj=%p class=%s.%s",
+                   store,
+                   fn_class_get_namespace(stk) ?: "",
+                   fn_class_get_name(stk) ?: "?");
+            printStringField(stk, store, "purchaseKey", "STORE");
+            printStringField(stk, store, "googlePlayPassKey", "STORE");
+        } else {
+            logMsg(@"store null");
         }
     }
 
-    if (!g_patchedOnce) {
-        g_patchedOnce = YES;
-        logMsg(@"fields patched, edits=%d", g_editCount);
-        if (!g_alertDone) {
-            g_alertDone = YES;
-            showAlert(@"TF3 IAP", [NSString stringWithFormat:@"fields patched (edits=%d)", g_editCount]);
-        }
-    }
+    g_done = YES;
+    writeLog();
+    showAlert(@"diag done - check log");
 }
 
 static void startPolling(void) {
-    // 1) 等 domain
     for (int i = 0; i < 240; i++) {
         resolveAPI();
-        if (fn_domain_get) {
-            Il2CppDomain *d = fn_domain_get();
-            if (d) {
-                g_domainReady = YES;
-                logMsg(@"domain ready at iter %d", i);
-                break;
-            }
+        if (fn_domain_get && fn_domain_get()) {
+            logMsg(@"domain ready at %d", i);
+            break;
         }
-        if (i % 8 == 0) logMsg(@"waiting domain iter=%d", i);
         usleep(250000);
     }
-    if (!g_domainReady) {
-        logMsg(@"domain never ready");
-        return;
-    }
-
-    // 2) 每 0.5 秒在主线程尝试一次，持续 120 次（60 秒）
-    for (int i = 0; i < 120 && !g_patchedOnce; i++) {
+    for (int i = 0; i < 120 && !g_done; i++) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            tryPatchMainThread();
+            diagOnMainThread();
         });
         usleep(500000);
     }
-
-    // 3) 即使没拿到 service 也继续低频轮询
-    for (int i = 0; i < 60 && !g_patchedOnce; i++) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            tryPatchMainThread();
-        });
-        usleep(1000000);
-    }
-    logMsg(@"polling finished, patched=%d edits=%d", g_patchedOnce, g_editCount);
+    logMsg(@"polling finished done=%d", g_done);
 }
 
 __attribute__((constructor))
 static void init_bypass(void) {
     g_log = [NSMutableString new];
-    logMsg(@"v4 dylib loaded");
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (!g_alertLoaded) {
-            g_alertLoaded = YES;
-            showAlert(@"TF3 IAP", @"v4 loaded");
-        }
-    });
-
+    logMsg(@"v5 diag loaded");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         startPolling();
