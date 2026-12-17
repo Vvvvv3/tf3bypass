@@ -1,18 +1,84 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import <StoreKit/StoreKit.h>
-#import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
-#import <mach-o/nlist.h>
+#import <mach/mach.h>
+#import <sys/mman.h>
+#import <objc/runtime.h>
 #import <dlfcn.h>
+#import <string.h>
+#import <ctype.h>
+#import <stdarg.h>
+
+typedef struct Il2CppDomain Il2CppDomain;
+typedef struct Il2CppAssembly Il2CppAssembly;
+typedef struct Il2CppImage Il2CppImage;
+typedef struct Il2CppClass Il2CppClass;
+typedef struct MethodInfo MethodInfo;
+typedef struct FieldInfo FieldInfo;
+typedef struct Il2CppType Il2CppType;
+typedef struct Il2CppObject Il2CppObject;
+typedef struct Il2CppException Il2CppException;
+
+static Il2CppDomain* (*fn_domain_get)(void);
+static const Il2CppAssembly** (*fn_domain_get_assemblies)(const Il2CppDomain*, size_t*);
+static Il2CppImage* (*fn_assembly_get_image)(const Il2CppAssembly*);
+static const char* (*fn_image_get_name)(const Il2CppImage*);
+static Il2CppClass* (*fn_class_from_name)(const Il2CppImage*, const char*, const char*);
+static const MethodInfo* (*fn_class_get_methods)(Il2CppClass*, void**);
+static const MethodInfo* (*fn_class_get_method_from_name)(Il2CppClass*, const char*, int);
+static const char* (*fn_method_get_name)(const MethodInfo*);
+static int (*fn_method_get_param_count)(const MethodInfo*);
+static const Il2CppType* (*fn_method_get_return_type)(const MethodInfo*);
+static FieldInfo* (*fn_class_get_fields)(Il2CppClass*, void**);
+static const char* (*fn_field_get_name)(FieldInfo*);
+static uint32_t (*fn_field_get_flags)(FieldInfo*);
+static const Il2CppType* (*fn_field_get_type)(FieldInfo*);
+static void (*fn_field_static_get_value)(FieldInfo*, void*);
+static void (*fn_field_static_set_value)(FieldInfo*, void*);
+static void (*fn_field_set_value)(Il2CppObject*, FieldInfo*, void*);
+static char* (*fn_type_get_name)(const Il2CppType*);
+static Il2CppObject* (*fn_runtime_invoke)(const MethodInfo*, void*, void**, Il2CppException**);
+static const char* (*fn_class_get_name)(Il2CppClass*);
+static const char* (*fn_class_get_namespace)(Il2CppClass*);
+static size_t (*fn_image_get_class_count)(const Il2CppImage*);
+static Il2CppClass* (*fn_image_get_class)(const Il2CppImage*, size_t);
+static void* (*fn_method_get_pointer)(const MethodInfo*);
+
+static uintptr_t g_text_start = 0, g_text_end = 0;
+static NSMutableString *g_log;
+static NSMutableSet *g_patched;
+
+static BOOL strstr_ci(const char *hay, const char *needle) {
+    if (!hay || !needle) return NO;
+    char h[256], n[256];
+    strncpy(h, hay, 255); h[255] = 0;
+    strncpy(n, needle, 255); n[255] = 0;
+    for (int i=0; h[i]; i++) h[i] = tolower((unsigned char)h[i]);
+    for (int i=0; n[i]; i++) n[i] = tolower((unsigned char)n[i]);
+    return strstr(h, n) != NULL;
+}
+
+static void logMsg(NSString *fmt, ...) {
+    va_list a; va_start(a, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:a];
+    va_end(a);
+    [g_log appendFormat:@"%@\n", s];
+    NSLog(@"[TF3IL2CPP] %@", s);
+}
+
+static void writeLog(void) {
+    NSString *doc = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject
+                     stringByAppendingPathComponent:@"tf3_il2cpp_log.txt"];
+    [g_log writeToFile:doc atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
 
 static void showAlert(NSString *msg) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIViewController *root = [UIApplication sharedApplication].keyWindow.rootViewController;
         while (root.presentedViewController) root = root.presentedViewController;
         if (!root) return;
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"TF3Bypass"
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"TF3 IL2CPP"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleAlert];
         [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
@@ -20,249 +86,223 @@ static void showAlert(NSString *msg) {
     });
 }
 
-static NSString *docPath(NSString *name) {
-    return [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject
-            stringByAppendingPathComponent:name];
-}
-
-static NSArray<NSString *> *keywords(void) {
-    return @[@"StoreKit", @"SK2", @"Purchase", @"Transaction", @"Product", @"Entitlement",
-             @"Receipt", @"Unlock", @"Premium", @"Paywall", @"PayWall", @"IAP", @"InApp",
-             @"Restore", @"Bought", @"Owned", @"IsFull", @"FullVersion", @"NonConsumable",
-             @"IsPaid", @"Verify", @"Entitled", @"License", @"Trial"];
-}
-
-static BOOL matches(NSString *s, NSArray<NSString *> *keys) {
-    if (s.length < 3 || s.length > 512) return NO;
-    for (NSString *k in keys) {
-        if ([s rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+static void findTextRange(void) {
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name || !strstr(name, "UnityFramework")) continue;
+        const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!hdr || hdr->magic != MH_MAGIC_64) continue;
+        const struct load_command *lc = (const struct load_command *)((const uint8_t*)hdr + sizeof(*hdr));
+        for (uint32_t c = 0; c < hdr->ncmds; c++) {
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg = (const struct segment_command_64*)lc;
+                if (strcmp(seg->segname, "__TEXT") == 0) {
+                    g_text_start = seg->vmaddr;
+                    g_text_end = seg->vmaddr + seg->vmsize;
+                    logMsg(@"UnityFramework __TEXT: 0x%lx - 0x%lx", g_text_start, g_text_end);
+                    return;
+                }
+            }
+            lc = (const struct load_command*)((const uint8_t*)lc + lc->cmdsize);
+        }
     }
+}
+
+static void resolveAPI(void) {
+#define R(fn, name) fn = (typeof(fn))dlsym(RTLD_DEFAULT, name); if (!fn) logMsg(@"missing %s", name);
+    R(fn_domain_get, "il2cpp_domain_get");
+    R(fn_domain_get_assemblies, "il2cpp_domain_get_assemblies");
+    R(fn_assembly_get_image, "il2cpp_assembly_get_image");
+    R(fn_image_get_name, "il2cpp_image_get_name");
+    R(fn_class_from_name, "il2cpp_class_from_name");
+    R(fn_class_get_methods, "il2cpp_class_get_methods");
+    R(fn_class_get_method_from_name, "il2cpp_class_get_method_from_name");
+    R(fn_method_get_name, "il2cpp_method_get_name");
+    R(fn_method_get_param_count, "il2cpp_method_get_param_count");
+    R(fn_method_get_return_type, "il2cpp_method_get_return_type");
+    R(fn_class_get_fields, "il2cpp_class_get_fields");
+    R(fn_field_get_name, "il2cpp_field_get_name");
+    R(fn_field_get_flags, "il2cpp_field_get_flags");
+    R(fn_field_get_type, "il2cpp_field_get_type");
+    R(fn_field_static_get_value, "il2cpp_field_static_get_value");
+    R(fn_field_static_set_value, "il2cpp_field_static_set_value");
+    R(fn_field_set_value, "il2cpp_field_set_value");
+    R(fn_type_get_name, "il2cpp_type_get_name");
+    R(fn_runtime_invoke, "il2cpp_runtime_invoke");
+    R(fn_class_get_name, "il2cpp_class_get_name");
+    R(fn_class_get_namespace, "il2cpp_class_get_namespace");
+    R(fn_image_get_class_count, "il2cpp_image_get_class_count");
+    R(fn_image_get_class, "il2cpp_image_get_class");
+    fn_method_get_pointer = (typeof(fn_method_get_pointer))dlsym(RTLD_DEFAULT, "il2cpp_method_get_pointer");
+}
+
+static void* getMethodPointer(const MethodInfo *m) {
+    if (fn_method_get_pointer) {
+        void *p = fn_method_get_pointer(m);
+        if (p) return p;
+    }
+    void **ptrs = (void**)m;
+    for (int i=0; i<4; i++) {
+        uintptr_t p = (uintptr_t)ptrs[i];
+        if (p >= g_text_start && p < g_text_end) return (void*)p;
+    }
+    return NULL;
+}
+
+static void patchBool(void *addr, BOOL retTrue) {
+    if (!addr) return;
+    uintptr_t p = (uintptr_t)addr;
+    if (p < g_text_start || p >= g_text_end) return;
+    NSString *key = [NSString stringWithFormat:@"%lx", (unsigned long)p];
+    if ([g_patched containsObject:key]) return;
+    [g_patched addObject:key];
+
+    uintptr_t page = p & ~(vm_page_size - 1);
+    kern_return_t kr = vm_protect(mach_task_self(), page, vm_page_size, false,
+                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE | VM_PROT_COPY);
+    if (kr != KERN_SUCCESS) {
+        logMsg(@"vm_protect fail %d at %p", kr, addr);
+        return;
+    }
+    uint32_t *ins = (uint32_t*)p;
+    ins[0] = retTrue ? 0x52800020 : 0x52800000;
+    ins[1] = 0xd65f03c0;
+    __builtin___clear_cache((char*)p, (char*)(p+8));
+    vm_protect(mach_task_self(), page, vm_page_size, false, VM_PROT_READ | VM_PROT_EXECUTE);
+    logMsg(@"patched %p -> return %d", addr, retTrue);
+}
+
+static BOOL isBoolPatchMethod(const char *name) {
+    const char *patterns[] = {
+        "IsUnlocked", "IsPermanentPurchaseUnlocked", "IsPurchaseUnlocked", "IsGameUnlocked",
+        "CheckPurchaseFullVersion", "IsGameAlreadyPurchased", "WasUnlockedAtStartup",
+        "IsGameWasPurchased", "HasUnlockPurchase", "IsFull", "IsFullVersion",
+        "IsRestored", "IsRestoredPurchases", "IsProductEntitled", "IsEntitled",
+        "IsPurchaseExist", "IsPurchased", "HasProLicense", "IsNeedShowPayWall",
+        "IsWithoutPurchase", "IsFreeTrial", "IsTrial", "IsUnlockedProduct",
+        "CheckActionsUnlock", "CheckEntitlement", "IsUnlock",
+        NULL
+    };
+    for (int i=0; patterns[i]; i++) if (strstr(name, patterns[i])) return YES;
     return NO;
 }
 
-static NSString *findImagePath(const char *substr) {
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (name && strstr(name, substr)) return [NSString stringWithUTF8String:name];
-    }
-    return nil;
+static BOOL isBoolPatchReturnTrue(const char *mname) {
+    if (strstr_ci(mname, "IsNeedShowPayWall") || strstr_ci(mname, "IsWithoutPurchase") ||
+        strstr_ci(mname, "IsFreeTrial") || strstr_ci(mname, "IsTrial")) return NO;
+    return YES;
 }
 
-static void dumpUnityStoreClasses(NSMutableString *out) {
-    NSArray *names = @[@"UnityFramework.StoreKitManager",
-                       @"UnityFramework.TransactionUseCase",
-                       @"UnityFramework.TransactionObserverUseCase",
-                       @"UnityFramework.StoreKitCallback",
-                       @"UnityFramework.TransactionResponse",
-                       @"UnityFramework.ProductResponse",
-                       @"UnityFramework.ProductUseCase",
-                       @"UnityFramework.PurchaseProductOptionsConverter",
-                       @"UnityFramework.PurchaseProductResponse"];
-    for (NSString *n in names) {
-        Class c = NSClassFromString(n);
-        [out appendFormat:@"\n=== %@ -> %@ ===\n", n, c ? @"FOUND" : @"nil"];
-        if (!c) continue;
-        [out appendFormat:@"super: %s\n", class_getSuperclass(c) ? class_getName(class_getSuperclass(c)) : "nil"];
-        unsigned int ivc;
-        Ivar *ivs = class_copyIvarList(c, &ivc);
-        for (unsigned int i = 0; i < ivc; i++) {
-            [out appendFormat:@"  ivar: %s (%s)\n", ivar_getName(ivs[i]), ivar_getTypeEncoding(ivs[i])];
-        }
-        free(ivs);
-        unsigned int pc;
-        objc_property_t *props = class_copyPropertyList(c, &pc);
-        for (unsigned int i = 0; i < pc; i++) {
-            [out appendFormat:@"  prop: %s (%s)\n", property_getName(props[i]), property_getAttributes(props[i])];
-        }
-        free(props);
-        unsigned int mc;
-        Method *ms = class_copyMethodList(c, &mc);
-        for (unsigned int i = 0; i < mc; i++) {
-            [out appendFormat:@"  method: %@ types=%s imp=%p\n",
-             NSStringFromSelector(method_getName(ms[i])),
-             method_getTypeEncoding(ms[i]),
-             method_getImplementation(ms[i])];
-        }
-        free(ms);
-    }
+static BOOL isIAPClass(const char *cname, const char *ns) {
+    const char *patterns[] = {"IAP", "Purchase", "PayWall", "Entitlement", "InApp", "CheckPurchase", NULL};
+    for (int i=0; patterns[i]; i++) if (strstr(cname, patterns[i])) return YES;
+    return NO;
 }
 
-static void scanMachOSymbols(NSString *path, NSMutableString *out) {
-    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
-    if (!data) { [out appendFormat:@"cannot read %@\n", path]; return; }
-    const uint8_t *bytes = data.bytes;
-    if (data.length < sizeof(struct mach_header_64)) return;
-    const struct mach_header_64 *hdr = (const struct mach_header_64 *)bytes;
-    if (hdr->magic != MH_MAGIC_64) return;
-    const struct load_command *lc = (const struct load_command *)(bytes + sizeof(*hdr));
-    uint64_t textVM = 0;
-    const struct symtab_command *symtab = NULL;
-    for (uint32_t i = 0; i < hdr->ncmds; i++) {
-        if (lc->cmd == LC_SEGMENT_64) {
-            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-            if (strcmp(seg->segname, "__TEXT") == 0) textVM = seg->vmaddr;
-        } else if (lc->cmd == LC_SYMTAB) {
-            symtab = (const struct symtab_command *)lc;
-        }
-        lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
-    }
-    if (!symtab) { [out appendString:@"no LC_SYMTAB\n"]; return; }
-    const struct nlist_64 *syms = (const struct nlist_64 *)(bytes + symtab->symoff);
-    const char *strtab = (const char *)(bytes + symtab->stroff);
-    NSArray *keys = keywords();
-    int count = 0;
-    for (uint32_t i = 0; i < symtab->nsyms; i++) {
-        uint32_t strx = syms[i].n_un.n_strx;
-        if (strx == 0 || strx >= symtab->strsize) continue;
-        const char *name = strtab + strx;
-        if (!name || !*name) continue;
-        NSString *s = [NSString stringWithUTF8String:name];
-        if (!s || !matches(s, keys)) continue;
-        uint64_t val = syms[i].n_value;
-        uint64_t off = (val >= textVM) ? (val - textVM) : val;
-        [out appendFormat:@"SYM off=0x%llx vm=0x%llx %@\n", off, val, s];
-        if (++count > 8000) break;
-    }
-    [out appendFormat:@"total matched symbols: %d\n", count];
+static BOOL isUnlockBoolField(const char *name) {
+    const char *patterns[] = {"nlock", "urchas", "remium", "full", "wned", "ought", "entitle", "restored", "trial", NULL};
+    for (int i=0; patterns[i]; i++) if (strstr_ci(name, patterns[i])) return YES;
+    return NO;
 }
 
-static void scanMetadataStrings(NSString *path, NSMutableString *out) {
-    NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
-    if (!data) { [out appendFormat:@"cannot read %@\n", path]; return; }
-    const uint8_t *bytes = data.bytes;
-    size_t len = data.length;
-    NSArray *keys = keywords();
-    NSMutableSet *set = [NSMutableSet set];
-    size_t i = 0;
-    while (i < len) {
-        if (bytes[i] < 0x20 || bytes[i] > 0x7e) { i++; continue; }
-        size_t start = i;
-        while (i < len && bytes[i] >= 0x20 && bytes[i] <= 0x7e) i++;
-        size_t slen = i - start;
-        if (slen >= 4 && slen <= 256) {
-            NSString *s = [[NSString alloc] initWithBytes:bytes + start length:slen encoding:NSASCIIStringEncoding];
-            if (s && matches(s, keys)) {
-                [set addObject:s];
-                if (set.count >= 6000) break;
+static void processInstance(Il2CppClass *klass, const char *ns, const char *cname) {
+    Il2CppObject *inst = NULL;
+    void *iter = NULL;
+    FieldInfo *field;
+    while ((field = fn_class_get_fields(klass, &iter))) {
+        uint32_t flags = fn_field_get_flags ? fn_field_get_flags(field) : 0;
+        if (!(flags & 0x0010)) continue;
+        const char *fname = fn_field_get_name(field);
+        const Il2CppType *ftype = fn_field_get_type(field);
+        char *tname = ftype ? fn_type_get_name(ftype) : NULL;
+        if (tname && (strstr_ci(fname, "instance") || strstr_ci(fname, "current") ||
+                      strstr_ci(tname, cname) || strstr_ci(tname, "IAP") ||
+                      strstr_ci(tname, "Manager") || strstr_ci(tname, "Resolver") ||
+                      strstr_ci(tname, "Store"))) {
+            void *val = NULL;
+            fn_field_static_get_value(field, &val);
+            if (val) { inst = (Il2CppObject*)val; logMsg(@"%s.%s instance via %s = %p", ns, cname, fname, val); }
+        }
+        if (tname) free(tname);
+        if (inst) break;
+    }
+    if (!inst) {
+        const char *getters[] = {"get_Instance", "get_instance", NULL};
+        for (int i=0; getters[i]; i++) {
+            const MethodInfo *m = fn_class_get_method_from_name(klass, getters[i], 0);
+            if (m) {
+                Il2CppException *exc = NULL;
+                Il2CppObject *o = fn_runtime_invoke(m, NULL, NULL, &exc);
+                if (o && !exc) { inst = o; logMsg(@"instance via %s = %p", getters[i], o); break; }
             }
         }
     }
-    for (NSString *s in set) [out appendFormat:@"META: %@\n", s];
-    [out appendFormat:@"total meta strings: %lu\n", (unsigned long)set.count];
-}
+    if (!inst) { logMsg(@"no instance for %s.%s", ns, cname); return; }
 
-static void scanImageCStrings(const struct mach_header_64 *hdr, NSMutableString *out) {
-    const struct load_command *lc = (const struct load_command *)((const uint8_t *)hdr + sizeof(*hdr));
-    NSArray *keys = keywords();
-    NSMutableSet *set = [NSMutableSet set];
-    for (uint32_t i = 0; i < hdr->ncmds; i++) {
-        if (lc->cmd == LC_SEGMENT_64) {
-            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-            const struct section_64 *sec = (const struct section_64 *)((const uint8_t *)seg + sizeof(*seg));
-            for (uint32_t j = 0; j < seg->nsects; j++) {
-                const char *sname = sec[j].sectname;
-                if (strstr(sname, "cstring") || strstr(sname, "objc_methname") ||
-                    strstr(sname, "objc_classname") || strstr(sname, "swift5") ||
-                    strstr(sname, "const") || strstr(sname, "ustring")) {
-                    size_t size = sec[j].size;
-                    if (size == 0 || size > 50 * 1024 * 1024) continue;
-                    const uint8_t *ptr = (const uint8_t *)sec[j].addr;
-                    if (!ptr) continue;
-                    size_t k = 0;
-                    while (k < size) {
-                        if (ptr[k] < 0x20 || ptr[k] > 0x7e) { k++; continue; }
-                        size_t st = k;
-                        while (k < size && ptr[k] >= 0x20 && ptr[k] <= 0x7e) k++;
-                        size_t sl = k - st;
-                        if (sl >= 4 && sl <= 256) {
-                            NSString *str = [[NSString alloc] initWithBytes:ptr + st length:sl encoding:NSASCIIStringEncoding];
-                            if (str && matches(str, keys)) {
-                                [set addObject:str];
-                                if (set.count >= 6000) break;
-                            }
-                        }
-                    }
-                }
-            }
+    iter = NULL;
+    while ((field = fn_class_get_fields(klass, &iter))) {
+        uint32_t flags = fn_field_get_flags ? fn_field_get_flags(field) : 0;
+        const char *fname = fn_field_get_name(field);
+        const Il2CppType *ftype = fn_field_get_type(field);
+        char *tname = ftype ? fn_type_get_name(ftype) : NULL;
+        if (tname && strstr(tname, "Boolean") && isUnlockBoolField(fname)) {
+            uint8_t val = 1;
+            if (strstr_ci(fname, "without") || strstr_ci(fname, "needshow")) val = 0;
+            if (flags & 0x10) fn_field_static_set_value(field, &val);
+            else fn_field_set_value(inst, field, &val);
+            logMsg(@"set field %s.%s = %d", cname, fname, val);
         }
-        lc = (const struct load_command *)((const uint8_t *)lc + lc->cmdsize);
+        if (tname) free(tname);
     }
-    for (NSString *s in set) [out appendFormat:@"IMGSTR: %@\n", s];
-    [out appendFormat:@"total img strings: %lu\n", (unsigned long)set.count];
-}
 
-static void swizzleBoolMethodsOfUnityStoreClasses(NSMutableString *out) {
-    int n = objc_getClassList(NULL, 0);
-    Class *cls = (Class *)malloc(sizeof(Class) * n);
-    n = objc_getClassList(cls, n);
-    NSArray *keys = keywords();
-    for (int i = 0; i < n; i++) {
-        const char *cname = class_getName(cls[i]);
-        if (!cname || !strstr(cname, "UnityFramework.")) continue;
-        NSString *cn = [NSString stringWithUTF8String:cname];
-        if (!matches(cn, keys)) continue;
-        unsigned int mc;
-        Method *ms = class_copyMethodList(cls[i], &mc);
-        for (unsigned int j = 0; j < mc; j++) {
-            const char *types = method_getTypeEncoding(ms[j]);
-            if (!types || !types[0]) continue;
-            char rt = types[0];
-            SEL sel = method_getName(ms[j]);
-            NSString *sn = NSStringFromSelector(sel);
-            if ((rt == 'B' || rt == 'c' || rt == 'i' || rt == 'q') &&
-                ([sn rangeOfString:@"purchas" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                 [sn rangeOfString:@"unlock" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                 [sn rangeOfString:@"entitle" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                 [sn rangeOfString:@"own" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                 [sn rangeOfString:@"valid" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                 [sn rangeOfString:@"full" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                 [sn rangeOfString:@"premium" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
-                IMP imp = imp_implementationWithBlock(^long(id self) {
-                    return 1;
-                });
-                method_setImplementation(ms[j], imp);
-                [out appendFormat:@"SWIZZLED %@ -%@ -> 1\n", cn, sn];
-            }
+    const char *methods[] = {"Unlock", "UnlockAllGameplay", "UnlockGame", "SetPurchaseUnlocked",
+                             "TryUnlockGame", "RefreshEntitlement", "UpdatePurchaseStatus", NULL};
+    for (int i=0; methods[i]; i++) {
+        const MethodInfo *m = fn_class_get_method_from_name(klass, methods[i], 0);
+        if (m) {
+            Il2CppException *exc = NULL;
+            fn_runtime_invoke(m, inst, NULL, &exc);
+            logMsg(@"invoked %s on %s, exc=%p", methods[i], cname, exc);
         }
-        free(ms);
     }
-    free(cls);
 }
 
-__attribute__((constructor))
-static void init_bypass(void) {
-    showAlert(@"TF3Bypass loaded OK (diag v2)");
-
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        NSMutableString *classes = [NSMutableString string];
-        dumpUnityStoreClasses(classes);
-        [classes writeToFile:docPath(@"tf3_unity_store_classes.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
-
-        NSMutableString *swz = [NSMutableString string];
-        swizzleBoolMethodsOfUnityStoreClasses(swz);
-        [swz writeToFile:docPath(@"tf3_swizzle_log.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
-
-        NSString *ufPath = findImagePath("UnityFramework");
-        NSMutableString *syms = [NSMutableString string];
-        [syms appendFormat:@"UnityFramework path: %@\n", ufPath];
-        if (ufPath) scanMachOSymbols(ufPath, syms);
-        [syms writeToFile:docPath(@"tf3_unity_symbols.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
-
-        NSString *metaPath = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"Data/Managed/Metadata/global-metadata.dat"];
-        NSMutableString *meta = [NSMutableString string];
-        [meta appendFormat:@"meta path: %@\n", metaPath];
-        scanMetadataStrings(metaPath, meta);
-        [meta writeToFile:docPath(@"tf3_metadata_strings.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
-
-        NSMutableString *img = [NSMutableString string];
-        if (ufPath) {
-            NSData *d = [NSData dataWithContentsOfFile:ufPath options:NSDataReadingMappedIfSafe error:nil];
-            if (d && d.length >= sizeof(struct mach_header_64)) {
-                scanImageCStrings((const struct mach_header_64 *)d.bytes, img);
-            }
+static void processClass(Il2CppClass *klass, const char *ns, const char *cname) {
+    logMsg(@"\n=== CLASS %s.%s ===", ns, cname);
+    void *iter = NULL;
+    FieldInfo *field;
+    while ((field = fn_class_get_fields(klass, &iter))) {
+        const char *fname = fn_field_get_name(field);
+        uint32_t flags = fn_field_get_flags ? fn_field_get_flags(field) : 0;
+        const Il2CppType *ftype = fn_field_get_type(field);
+        char *tname = ftype ? fn_type_get_name(ftype) : NULL;
+        logMsg(@"  field %s (static=%d) : %s", fname, (flags&0x10)!=0, tname?tname:"?");
+        if (tname) free(tname);
+    }
+    iter = NULL;
+    const MethodInfo *m;
+    while ((m = fn_class_get_methods(klass, &iter))) {
+        const char *mname = fn_method_get_name(m);
+        const Il2CppType *rt = fn_method_get_return_type(m);
+        char *rtname = rt ? fn_type_get_name(rt) : NULL;
+        int pc = fn_method_get_param_count(m);
+        void *ptr = getMethodPointer(m);
+        logMsg(@"  method %s (args=%d) : %s ptr=%p", mname, pc, rtname?rtname:"?", ptr);
+        if (rtname && strstr(rtname, "Boolean") && isBoolPatchMethod(mname) && ptr) {
+            BOOL ret = isBoolPatchReturnTrue(mname);
+            patchBool(ptr, ret);
         }
-        [img writeToFile:docPath(@"tf3_img_strings.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
-
-        showAlert(@"scan done! check Documents");
-    });
+        if (rtname) free(rtname);
+    }
 }
+
+static void processDomain(Il2CppDomain *domain) {
+    size_t asmCount = 0;
+    const Il2CppAssembly **asms = fn_domain_get_assemblies(domain, &asmCount);
+    for (size_t i=0; i<asmCount; i++) {
+        Il2CppImage *img = fn_assembly_get_image(asms[i]);
+        if (!img) continue;
+        const char *iname = fn_image_get_name(img);
+        logMsg(@"Image: %s", iname?iname:"?");
+        if (fn_image_get_class_count && fn_image_get_class) {
+            size_t
