@@ -9,7 +9,9 @@
 #import <string.h>
 #import <ctype.h>
 #import <stdarg.h>
-
+#import <unistd.h>
+#import <stdlib.h>
+#import <dispatch/dispatch.h>
 typedef struct Il2CppDomain Il2CppDomain;
 typedef struct Il2CppAssembly Il2CppAssembly;
 typedef struct Il2CppImage Il2CppImage;
