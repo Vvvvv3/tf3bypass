@@ -305,4 +305,57 @@ static void processDomain(Il2CppDomain *domain) {
         const char *iname = fn_image_get_name(img);
         logMsg(@"Image: %s", iname?iname:"?");
         if (fn_image_get_class_count && fn_image_get_class) {
-            size_t
+            size_t cc = fn_image_get_class_count(img);
+            for (size_t j=0; j<cc; j++) {
+                Il2CppClass *klass = fn_image_get_class(img, j);
+                if (!klass) continue;
+                const char *cname = fn_class_get_name(klass);
+                const char *ns = fn_class_get_namespace(klass);
+                if (cname && isIAPClass(cname, ns)) {
+                    processClass(klass, ns?ns:"", cname);
+                    processInstance(klass, ns?ns:"", cname);
+                }
+            }
+        }
+    }
+}
+
+static void pollDomain(void) {
+    for (int i=0; i<60; i++) {
+        Il2CppDomain *d = fn_domain_get();
+        if (d) {
+            logMsg(@"domain ready at iter %d", i);
+            processDomain(d);
+            writeLog();
+            showAlert(@"IL2CPP patched! Check tf3_il2cpp_log.txt");
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                logMsg(@"second pass...");
+                processDomain(d);
+                writeLog();
+                showAlert(@"IL2CPP second pass done");
+            });
+            return;
+        }
+        usleep(250000);
+    }
+    writeLog();
+    showAlert(@"IL2CPP domain timeout");
+}
+
+__attribute__((constructor))
+static void init_bypass(void) {
+    g_log = [NSMutableString new];
+    g_patched = [NSMutableSet new];
+    findTextRange();
+    resolveAPI();
+
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIApplicationDidFinishLaunchingNotification
+                    object:nil queue:nil
+                usingBlock:^(NSNotification *n) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            pollDomain();
+        });
+    }];
+}
