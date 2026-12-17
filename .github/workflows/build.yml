@@ -5,23 +5,23 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-      - run: brew install ldid
-      - run: |
-          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
-          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
-          echo "$HOME/theos/bin" >> "$GITHUB_PATH"
-      - run: |
-          mkdir -p "$THEOS/sdks"
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/sdks
-          cd /tmp/sdks
-          git sparse-checkout set iPhoneOS16.5.sdk
-          mv iPhoneOS16.5.sdk "$THEOS/sdks/"
-      - run: make
-      - run: |
+      - name: Compile dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK=$SDK"
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -dynamiclib \
+            -fobjc-arc -O2 \
+            -isysroot "$SDK" \
+            -framework Foundation -framework UIKit -framework StoreKit \
+            -o TrueFearBypass.dylib bypass.m
+          codesign --force --sign - TrueFearBypass.dylib || true
+          ls -la TrueFearBypass.dylib
           mkdir -p dist
-          find .theos -name '*.dylib' -exec cp {} dist/ \;
-          ls -la dist
+          cp TrueFearBypass.dylib dist/
       - uses: actions/upload-artifact@v4
         with:
           name: dylib
-          path: dist
+          path: dist/TrueFearBypass.dylib
