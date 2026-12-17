@@ -2,7 +2,7 @@ name: build
 on: [push, workflow_dispatch]
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - run: brew install ldid
@@ -12,8 +12,10 @@ jobs:
           echo "$HOME/theos/bin" >> "$GITHUB_PATH"
       - run: |
           mkdir -p "$THEOS/sdks"
-          git clone --depth 1 https://github.com/theos/sdks.git /tmp/sdks
-          mv /tmp/sdks/iPhoneOS16.5.sdk "$THEOS/sdks/"
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/sdks
+          cd /tmp/sdks
+          git sparse-checkout set iPhoneOS16.5.sdk
+          mv iPhoneOS16.5.sdk "$THEOS/sdks/"
       - run: make
       - run: |
           mkdir -p dist
@@ -22,4 +24,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: dylib
-          path: dist 
+          path: dist
